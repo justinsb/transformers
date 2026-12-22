@@ -454,15 +454,15 @@ class DeferredStopCheck(StopCheck):
     ) -> bool:
         """
         Whether the stop decision can safely be deferred by a step, in this decoding context.
-        We defer on `"mps"`, and on `"cuda"` when the forward is compiled. In general, deferring only pays off when the device itself
-        (in opposition to the cpu) is the bottleneck.
+        We defer on `"mps"`, and on `"cuda"` or `"tpu"` when the forward is compiled. In general, deferring only pays off when the
+        device itself (in opposition to the cpu) is the bottleneck.
         If the user requests to return the `Cache`, we need this `Cache` to be able to rollback its states correctly, so that the last
         `forward` can be correctly reverted.
         """
         # Skip if it's an assistant
         if is_assistant:
             return False
-        if not (device.type == "mps" or (device.type == "cuda" and will_compile)):
+        if not (device.type == "mps" or (device.type in ("cuda", "tpu") and will_compile)):
             return False
         # Since this is called after prefill, if we still do not have any cache, it means we'll never have one
         if cache is None:

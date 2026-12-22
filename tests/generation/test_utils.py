@@ -6647,18 +6647,24 @@ class _CollectingStreamer:
 
 @require_torch
 class DeferredStopCheckSupportTest(unittest.TestCase):
-    """Where the stop decision is deferred: mps always, cuda only for a compiled forward, never for an assistant."""
+    """Where the stop decision is deferred: mps always, cuda and tpu only for a compiled forward, never for an assistant."""
 
     def test_devices(self):
+        from types import SimpleNamespace
+
         is_supported = DeferredStopCheck.is_supported
         mps, cuda, cpu = torch.device("mps"), torch.device("cuda"), torch.device("cpu")
+        tpu = SimpleNamespace(type="tpu")
         self.assertTrue(is_supported(mps, None, False, is_assistant=False))
         self.assertTrue(is_supported(mps, None, False, is_assistant=False, will_compile=True))
-        # An uncompiled CUDA forward is host-bound: deferring gains nothing there
+        # An uncompiled CUDA or TPU forward is host-bound: deferring gains nothing there
         self.assertFalse(is_supported(cuda, None, False, is_assistant=False))
         self.assertTrue(is_supported(cuda, None, False, is_assistant=False, will_compile=True))
+        self.assertFalse(is_supported(tpu, None, False, is_assistant=False))
+        self.assertTrue(is_supported(tpu, None, False, is_assistant=False, will_compile=True))
         self.assertFalse(is_supported(cpu, None, False, is_assistant=False, will_compile=True))
         self.assertFalse(is_supported(cuda, None, False, is_assistant=True, will_compile=True))
+        self.assertFalse(is_supported(tpu, None, False, is_assistant=True, will_compile=True))
 
 
 @require_torch_accelerator
