@@ -2619,7 +2619,7 @@ class GenerationMixin(ContinuousMixin):
             return False
         if not model_kwargs.get("use_cache", True):
             return False
-        if not (isinstance(cache, StaticCache) and cache.is_compileable and not any(cache.is_linear)):
+        if not (isinstance(cache, StaticCache) and cache.is_compileable and not all(cache.is_linear)):
             return False
         if self.is_remote_code() or hasattr(self, "create_masks_for_generate"):
             return False
@@ -4734,7 +4734,18 @@ class GenerationMixin(ContinuousMixin):
                         is_first_iteration=is_first_iteration,
                         **model_kwargs,
                     )
-                model_forward = self._get_model_forward(True, cache, generation_config.compile_config)
+                # Prefill runs once per sequence with much larger intermediate activations (and may
+                # lazily initialize LinearAttentionLayer cache buffers or exceed small-M grouped GEMM
+                # thresholds). Compile it in `mode="default"` rather than CUDA-graphed modes while
+                # keeping decode in `reduce-overhead`.
+                prefill_compile_config = generation_config.compile_config
+                if prefill_compile_config is not None and prefill_compile_config.mode in (
+                    "reduce-overhead",
+                    "max-autotune",
+                ):
+                    prefill_compile_config = copy.deepcopy(prefill_compile_config)
+                    prefill_compile_config.mode = "default"
+                model_forward = self._get_model_forward(True, cache, prefill_compile_config)
                 return model_forward(**model_inputs, return_dict=True)
             model_inputs = self.prepare_inputs_for_generation(
                 input_ids,

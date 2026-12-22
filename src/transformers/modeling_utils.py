@@ -4912,16 +4912,28 @@ class PreTrainedModel(
         non-compiled/compiled `forward` during inference, especially to switch between prefill (where we don't
         want to use compiled version to avoid recomputing the graph with new shapes) and iterative decoding
         (where we want the speed-ups of compiled version with static shapes)."""
-        # Only reset it if not present or different from previous config
         compile_config = compile_config or self._default_compile_config()
-        default_config = getattr(self.generation_config, "compile_config", None) or self._default_compile_config()
-        if (
-            not hasattr(self, "_compiled_call")
-            or getattr(self, "_last_compile_config", default_config) != compile_config
-        ):
-            self._last_compile_config = compile_config
-            self._compiled_call = torch.compile(self.__call__, **compile_config.to_dict())
-        return self._compiled_call
+        cfg_dict = compile_config.to_dict()
+        cfg_key = (
+            cfg_dict.get("fullgraph"),
+            cfg_dict.get("dynamic"),
+            cfg_dict.get("backend"),
+            cfg_dict.get("mode"),
+            tuple(sorted((cfg_dict.get("options") or {}).items())),
+        )
+        compiled_calls: dict[Any, Callable] | None = getattr(self, "_compiled_calls", None)
+        if compiled_calls is None:
+            compiled_calls = {}
+            self._compiled_calls = compiled_calls
+        compiled = compiled_calls.get(cfg_key)
+        if compiled is None:
+            compiled = torch.compile(self.__call__, **cfg_dict)
+            if len(compiled_calls) >= 4:
+                compiled_calls.pop(next(iter(compiled_calls)))
+            compiled_calls[cfg_key] = compiled
+        self._last_compile_config = compile_config
+        self._compiled_call = compiled
+        return compiled
 
     @classmethod
     def is_backend_compatible(cls):
