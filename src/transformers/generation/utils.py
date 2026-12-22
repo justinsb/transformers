@@ -3479,7 +3479,9 @@ class GenerationMixin(ContinuousMixin):
             rep_procs = [p for p in logits_processor if isinstance(p, RepetitionPenaltyLogitsProcessor)]
             track_output_ids = bool(rep_procs)
             if track_output_ids:
-                output_ids = torch.full((batch_size, max_length), vocab_size, dtype=input_ids.dtype, device=input_ids.device)
+                output_ids = torch.full(
+                    (batch_size, cache.get_max_length()), vocab_size, dtype=input_ids.dtype, device=input_ids.device
+                )
                 init_ids = input_ids
                 # Pre-mask ignored prompt positions (e.g., left padding) to vocab_size once so the
                 # compiled decode step runs a single static-shape RepetitionPenaltyLogitsProcessor.
