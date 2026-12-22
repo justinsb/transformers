@@ -594,6 +594,8 @@ class StaticLayer(CacheLayerMixin):
             raise RuntimeError(
                 "Static layers can only be cropped by passing a negative int, to specify how many tokens to remove"
             )
+        if tokens_to_remove == 0 or not self.is_initialized:
+            return
         # Note that we do not touch the actual `keys` and `values` tensors, we simply take care of updating `cumulative_length` so that
         # the next `update` will overwrite the stale states
         # Note that has to be performed in-place, as we have a static address that we need to keep
