@@ -681,6 +681,15 @@ def is_torch_bf16_gpu_available() -> bool:
     if is_torch_tpu_available():
         # bfloat16 is always supported on TPUs; torch.tpu has no is_bf16_supported()
         return True
+    privateuse1_backend = getattr(torch._C, "_get_privateuse1_backend_name", lambda: None)()
+    if privateuse1_backend not in (None, "privateuseone"):
+        mod = getattr(torch, privateuse1_backend, None)
+        if mod is not None and getattr(mod, "is_available", lambda: False)():
+            if hasattr(mod, "is_bf16_supported"):
+                return bool(mod.is_bf16_supported())
+            if hasattr(mod, "get_amp_supported_dtype"):
+                return torch.bfloat16 in mod.get_amp_supported_dtype()
+            return True
     return False
 
 

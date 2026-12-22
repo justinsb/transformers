@@ -1963,6 +1963,13 @@ class TrainingArguments:
             elif is_torch_tpu_available():
                 device = torch.device("tpu:0")
                 torch.accelerator.set_device_index(device)
+            elif (
+                (privateuse1_backend := getattr(torch._C, "_get_privateuse1_backend_name", lambda: None)())
+                not in (None, "privateuseone")
+                and getattr(getattr(torch, privateuse1_backend, None), "is_available", lambda: False)()
+            ):
+                device = torch.device(f"{privateuse1_backend}:0")
+                torch.accelerator.set_device_index(device)
             else:
                 # Default to cuda:0 (respects CUDA_VISIBLE_DEVICES); nn.DataParallel handles n_gpu > 1
                 device = torch.device(
