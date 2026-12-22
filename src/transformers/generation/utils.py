@@ -2490,8 +2490,14 @@ class GenerationMixin(ContinuousMixin):
 
         cache = model_kwargs.get("cache")
         # Base logic
-        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu", "mps"] or bool(
-            generation_config.compile_config is not None and generation_config.compile_config._compile_all_devices
+        privateuse1_backend = getattr(torch._C, "_get_privateuse1_backend_name", lambda: None)()
+        valid_hardware = (
+            self.device.type in ["cuda", "xpu", "neuron", "tpu", "mps"]
+            or (privateuse1_backend is not None and self.device.type == privateuse1_backend)
+            or bool(
+                generation_config.compile_config is not None
+                and generation_config.compile_config._compile_all_devices
+            )
         )
         # Note: for some models that only use linear attention (e.g. Mamba), even a DynamicCache is compilable since all
         # Encoder-decoder models hold that cache in a subcache, so we unwrap it to check the cache the decoder actually generates with

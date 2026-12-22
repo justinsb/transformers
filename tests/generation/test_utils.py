@@ -6666,6 +6666,25 @@ class DeferredStopCheckSupportTest(unittest.TestCase):
         self.assertFalse(is_supported(cuda, None, False, is_assistant=True, will_compile=True))
         self.assertFalse(is_supported(tpu, None, False, is_assistant=True, will_compile=True))
 
+    def test_privateuse1_auto_compile_criteria(self):
+        from types import SimpleNamespace
+
+        from transformers import GenerationConfig
+        from transformers.generation.utils import GenerationMixin
+
+        fake_cache = SimpleNamespace(is_compileable=True)
+        fake_model = SimpleNamespace(device=SimpleNamespace(type="vxpu"))
+        gen_cfg = GenerationConfig()
+        with patch.object(torch._C, "_get_privateuse1_backend_name", return_value="vxpu"):
+            self.assertTrue(
+                GenerationMixin._valid_auto_compile_criteria(fake_model, {"cache": fake_cache}, gen_cfg)
+            )
+        fake_cpu = SimpleNamespace(device=torch.device("cpu"))
+        with patch.object(torch._C, "_get_privateuse1_backend_name", return_value="vxpu"):
+            self.assertFalse(
+                GenerationMixin._valid_auto_compile_criteria(fake_cpu, {"cache": fake_cache}, gen_cfg)
+            )
+
 
 @require_torch_accelerator
 class DeferredStopCheckIntegrationTest(unittest.TestCase):
