@@ -60,6 +60,50 @@ class LogitsProcessor:
         )
 
 
+def _fused_top_k_top_p(
+    scores: torch.Tensor, top_k: int, top_p: float, min_tokens_to_keep: int
+) -> torch.Tensor:
+    """Applies `TopKLogitsWarper` followed by `TopPLogitsWarper` without sorting the full vocabulary.
+
+    Exact even when multiple tokens tie at the k-th boundary (preserving `TopKLogitsWarper`'s
+    `scores < threshold` semantics) and free of host synchronizations.
+    """
+    vocab_size = scores.size(-1)
+    k = min(top_k, vocab_size)
+    topk_vals, topk_idx = torch.topk(scores, k, dim=-1, largest=True, sorted=True)
+    threshold = topk_vals[..., -1:]
+    finite_thresh = torch.isfinite(threshold)
+    gt_in = topk_vals > threshold
+    eq_vocab = (scores == threshold) & finite_thresh
+    m_total = eq_vocab.sum(dim=-1, keepdim=True)
+    m_in = ((topk_vals == threshold) & finite_thresh).sum(dim=-1, keepdim=True)
+    m_out = m_total - m_in
+
+    max_val = topk_vals[..., :1]
+    shift = torch.where(torch.isfinite(max_val), max_val, torch.zeros_like(max_val))
+    w_in = torch.exp(topk_vals - shift)
+    w_eq = torch.where(finite_thresh, torch.exp(threshold - shift), torch.zeros_like(threshold))
+    z = w_in.sum(dim=-1, keepdim=True) + m_out.to(w_in.dtype) * w_eq
+    z = torch.where(z > 0, z, torch.ones_like(z))
+
+    p_in_asc = (w_in / z).flip(-1)
+    p_eq = w_eq / z
+    cumprobs_in_asc = m_out.to(p_in_asc.dtype) * p_eq + p_in_asc.cumsum(dim=-1)
+    remove_in_asc = cumprobs_in_asc <= (1.0 - top_p)
+    remove_in_asc[..., -min_tokens_to_keep:] = False
+    kept_topk_vals = topk_vals.masked_fill(remove_in_asc.flip(-1), -float("inf"))
+
+    count_gt = gt_in.sum(dim=-1, keepdim=True)
+    min_keep_eq = (min_tokens_to_keep - count_gt).clamp(min=0)
+    rank_eq = eq_vocab.to(torch.int64).cumsum(dim=-1)
+    keep_eq = eq_vocab & ((rank_eq.to(p_eq.dtype) * p_eq > (1.0 - top_p)) | (rank_eq > m_total - min_keep_eq))
+
+    out = torch.where(keep_eq, scores, torch.full_like(scores, -float("inf")))
+    existing_topk = out.gather(-1, topk_idx)
+    scatter_vals = torch.where(gt_in, kept_topk_vals, existing_topk)
+    return out.scatter(-1, topk_idx, scatter_vals)
+
+
 class LogitsProcessorList(list):
     """
     This class can be used to create a list of [`LogitsProcessor`] to subsequently process a `scores` input tensor.
@@ -83,7 +127,28 @@ class LogitsProcessorList(list):
                 The processed prediction scores.
 
         """
-        for processor in self:
+        i = 0
+        n = len(self)
+        while i < n:
+            processor = self[i]
+            if (
+                i + 1 < n
+                and scores.dim() == 2
+                and type(processor) is TopKLogitsWarper
+                and type(self[i + 1]) is TopPLogitsWarper
+                and processor.filter_value == -float("inf")
+                and self[i + 1].filter_value == -float("inf")
+                and processor.top_k < scores.size(-1)
+            ):
+                scores = _fused_top_k_top_p(
+                    scores, processor.top_k, self[i + 1].top_p, self[i + 1].min_tokens_to_keep
+                )
+                i += 2
+                continue
+            if type(processor) in _STANDARD_TWO_ARG_PROCESSORS:
+                scores = processor(input_ids, scores)
+                i += 1
+                continue
             function_args = inspect.signature(processor.__call__).parameters
             if len(function_args) > 2:
                 if not all(arg in kwargs for arg in list(function_args.keys())[2:]):
@@ -94,6 +159,7 @@ class LogitsProcessorList(list):
                 scores = processor(input_ids, scores, **kwargs)
             else:
                 scores = processor(input_ids, scores)
+            i += 1
 
         return scores
 
@@ -3273,6 +3339,22 @@ class DiaEOSDelayPatternLogitsProcessor(LogitsProcessor):
         self.delay_pattern -= self.active_batches[:, None].int()
 
         return scores
+
+
+_STANDARD_TWO_ARG_PROCESSORS = frozenset(
+    {
+        TemperatureLogitsWarper,
+        RepetitionPenaltyLogitsProcessor,
+        TopKLogitsWarper,
+        TopPLogitsWarper,
+        TopHLogitsWarper,
+        MinPLogitsWarper,
+        TypicalLogitsWarper,
+        EpsilonLogitsWarper,
+        EtaLogitsWarper,
+        LogitNormalization,
+    }
+)
 
 
 def _equal(x, y):

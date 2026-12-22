@@ -1521,3 +1521,39 @@ class LogitsProcessorTest(unittest.TestCase):
         check_eos_logits(out=out, logits=logits, batch=1, channel=0, eos=eos)
         self.assertTrue(delay_pattern_processor.active_batches.all())
         self.assertTrue((delay_pattern_processor.delay_pattern == torch.tensor(delay_pattern) - 1).all())
+
+    def test_fused_top_k_top_p_parity(self):
+        torch.manual_seed(0)
+        cases = [
+            (torch.randn(4, 256, device=torch_device), 20, 0.8, 1),
+            (torch.ones(4, 15, device=torch_device) / 15.0, 3, 0.8, 1),
+            (
+                torch.tensor(
+                    [
+                        [1.0] * 8 + [0.5] * 7,
+                        [2.0, 1.0, 1.0, 1.0, 1.0, 1.0] + [0.0] * 9,
+                    ],
+                    device=torch_device,
+                ),
+                3,
+                0.8,
+                1,
+            ),
+            (
+                torch.tensor(
+                    [[1.0, 2.0] + [-float("inf")] * 18, [-float("inf")] * 20],
+                    device=torch_device,
+                ),
+                5,
+                0.8,
+                1,
+            ),
+            (torch.randn(4, 50, device=torch_device) * 100.0, 10, 0.1, 3),
+            (torch.ones(2, 10, device=torch_device), 2, 0.01, 4),
+        ]
+        for scores, top_k, top_p, min_keep in cases:
+            top_k_warp = TopKLogitsWarper(top_k=top_k, min_tokens_to_keep=min_keep)
+            top_p_warp = TopPLogitsWarper(top_p=top_p, min_tokens_to_keep=min_keep)
+            ref = top_p_warp(None, top_k_warp(None, scores.clone()))
+            got = LogitsProcessorList([top_k_warp, top_p_warp])(None, scores.clone())
+            torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5, equal_nan=True)
