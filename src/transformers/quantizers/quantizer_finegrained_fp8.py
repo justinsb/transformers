@@ -35,7 +35,22 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         if self.quantization_config.dequantize:
             return
 
-        if not torch.cuda.is_available() and not is_torch_xpu_available():
+        device_map = kwargs.get("device_map")
+        privateuse1_backend = getattr(torch._C, "_get_privateuse1_backend_name", lambda: None)()
+        uses_privateuse1 = privateuse1_backend not in (None, "privateuseone") and (
+            (isinstance(device_map, str) and device_map.split(":")[0] == privateuse1_backend)
+            or (isinstance(device_map, torch.device) and device_map.type == privateuse1_backend)
+            or (
+                isinstance(device_map, dict)
+                and any(
+                    (isinstance(v, str) and v.split(":")[0] == privateuse1_backend)
+                    or (isinstance(v, torch.device) and v.type == privateuse1_backend)
+                    for v in device_map.values()
+                )
+            )
+        )
+
+        if not torch.cuda.is_available() and not is_torch_xpu_available() and not uses_privateuse1:
             if self.pre_quantized:
                 logger.warning_once(
                     "Using FP8 quantized models requires a GPU or XPU, we will default to dequantizing the model to bf16 since no GPU or XPU is available"
@@ -57,7 +72,6 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
                 self.quantization_config.dequantize = True
                 return
 
-        device_map = kwargs.get("device_map")
         if device_map is None:
             logger.warning_once(
                 "You have loaded an FP8 model on CPU and have a CUDA or XPU device available, make sure to set "
