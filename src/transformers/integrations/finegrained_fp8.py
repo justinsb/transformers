@@ -143,6 +143,97 @@ def load_finegrained_fp8_kernel() -> FineGrainedFP8:
     return _FINEGRAINED_FP8
 
 
+def _aten_fp8_matmul(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    block_size: list[int] | None,
+    output_dtype: torch.dtype,
+    activation_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    del activation_scale
+    w = _dequantize_fp8_weight(weight, weight_scale_inv, block_size, output_dtype)
+    return F.linear(input.to(output_dtype), w)
+
+
+def _aten_fp8_batched_matmul(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    block_size: list[int] | None = None,
+    expert_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    assert expert_ids is not None
+    safe_ids = expert_ids.clamp(0, weight.size(0) - 1)
+    w = _dequantize_fp8_weight(weight[safe_ids], weight_scale_inv[safe_ids], block_size, input.dtype)
+    return torch.bmm(input.unsqueeze(1), w.transpose(-1, -2)).squeeze(1)
+
+
+def _aten_fp8_grouped_matmul(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    offsets: torch.Tensor,
+    tokens_per_expert: torch.Tensor,
+    block_size: list[int] | None = None,
+) -> torch.Tensor:
+    del tokens_per_expert
+    w = _dequantize_fp8_weight(weight, weight_scale_inv, block_size, input.dtype)
+    return _grouped_mm(input, w.transpose(-1, -2), offs=offsets)
+
+
+_ATEN_FINEGRAINED_FP8 = FineGrainedFP8(
+    matmul=_aten_fp8_matmul,
+    batched_matmul=_aten_fp8_batched_matmul,
+    grouped_matmul=_aten_fp8_grouped_matmul,
+)
+
+
+def _resolve_finegrained_fp8_kernel(device: torch.device) -> FineGrainedFP8:
+    """Resolve FP8 block-matmul ops for `device`.
+
+    - CUDA/ROCm: use `kernels-community/finegrained-fp8` Triton kernels.
+    - Non-CUDA backends that expose logical `torch.ops.<backend>.finegrained_fp8_{linear,batched_mm,grouped_mm}`
+      custom ops: forward directly so remote/custom accelerators can dispatch to their physical FP8 kernels.
+    - Other non-CUDA backends (e.g. TPU, CPU): fall back to pure-ATen dequantize + matmul.
+    """
+    if device.type == "cuda":
+        return load_finegrained_fp8_kernel()
+    ns = getattr(torch.ops, device.type, None)
+    if (
+        ns is not None
+        and hasattr(ns, "finegrained_fp8_linear")
+        and hasattr(ns, "finegrained_fp8_batched_mm")
+        and hasattr(ns, "finegrained_fp8_grouped_mm")
+    ):
+        linear_op = ns.finegrained_fp8_linear
+        batched_op = ns.finegrained_fp8_batched_mm
+        grouped_op = ns.finegrained_fp8_grouped_mm
+
+        def _backend_matmul(input, weight, weight_scale_inv, block_size, output_dtype, activation_scale=None):
+            if activation_scale is not None:
+                return _aten_fp8_matmul(input, weight, weight_scale_inv, block_size, output_dtype, activation_scale)
+            bs = list(block_size) if block_size is not None else None
+            return linear_op(input, weight, weight_scale_inv, bs).to(output_dtype)
+
+        def _backend_batched_matmul(input, weight, weight_scale_inv, block_size=None, expert_ids=None):
+            bs = list(block_size) if block_size is not None else None
+            return batched_op(input, weight, weight_scale_inv, expert_ids, bs)
+
+        def _backend_grouped_matmul(
+            input, weight, weight_scale_inv, offsets=None, tokens_per_expert=None, block_size=None
+        ):
+            bs = list(block_size) if block_size is not None else None
+            return grouped_op(input, weight, weight_scale_inv, offsets, tokens_per_expert, bs)
+
+        return FineGrainedFP8(
+            matmul=_backend_matmul,
+            batched_matmul=_backend_batched_matmul,
+            grouped_matmul=_backend_grouped_matmul,
+        )
+    return _ATEN_FINEGRAINED_FP8
+
+
 def _cdiv(a: int, b: int) -> int:
     """Ceiling division."""
     return (a + b - 1) // b
@@ -191,7 +282,7 @@ def finegrained_fp8_linear(
     dispatcher routes FP4 (``int8``-packed) weights automatically. ``output_dtype``
     defaults to ``input.dtype`` when left ``None``.
     """
-    finegrained_fp8 = load_finegrained_fp8_kernel()
+    finegrained_fp8 = _resolve_finegrained_fp8_kernel(input.device)
     output = finegrained_fp8.matmul(
         input,
         weight,
@@ -323,7 +414,7 @@ class FP8LinearFunction(torch.autograd.Function):
 
 
 def fp8_grouped_matmul(input, weight, weight_scale_inv, offsets, tokens_per_expert, block_size):
-    return load_finegrained_fp8_kernel().grouped_matmul(
+    return _resolve_finegrained_fp8_kernel(input.device).grouped_matmul(
         input,
         weight,
         weight_scale_inv,
@@ -547,7 +638,7 @@ def fp8_batched_mm_experts_forward(
             "Use the default eager dispatch or switch to activation_scheme='dynamic'."
         )
 
-    finegrained_fp8 = load_finegrained_fp8_kernel()
+    finegrained_fp8 = _resolve_finegrained_fp8_kernel(hidden_states.device)
 
     num_top_k = top_k_index.size(-1)
     num_tokens = hidden_states.size(0)
