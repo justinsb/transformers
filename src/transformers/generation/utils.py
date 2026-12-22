@@ -2215,6 +2215,7 @@ class GenerationMixin(ContinuousMixin):
         max_cache_len: int,
         prefill_chunk_size: int | None,
         model_kwargs,
+        early_init: bool = False,
     ) -> Cache:
         """
         Create a static cache for `generate`. To avoid recompilation, the new cache will use the maximum between the current
@@ -2238,9 +2239,9 @@ class GenerationMixin(ContinuousMixin):
                 "offloading": offload_cache,
             }
             cache = EncoderDecoderCache(cache, StaticCache(**cross_attention_cache_kwargs))
-        elif prefill_chunk_size is not None:
-            # Chunked prefill compiles the prefill, so eagerly init the fresh cache to avoid a recompile next call
-            # (#46421). Skipped (-> lazy init) when it can't be initialized on a single device.
+        elif prefill_chunk_size is not None or early_init:
+            # Chunked or compiled prefill compiles the prefill, so eagerly init the fresh cache to avoid a recompile
+            # next call (#46421). Skipped (-> lazy init) when it can't be initialized on a single device.
             init_shape = self._get_static_cache_init_shape()
             if init_shape is not None:
                 num_heads, head_dim = init_shape
@@ -2341,12 +2342,16 @@ class GenerationMixin(ContinuousMixin):
             if generation_config.max_cache_len is not None:
                 max_cache_length = max(max_cache_length, generation_config.max_cache_len)
             cache_batch_size = max(generation_config.num_beams, generation_config.num_return_sequences) * batch_size
+            compile_prefill = bool(
+                generation_config.compile_config is not None and generation_config.compile_config.compile_prefill
+            )
             model_kwargs["cache"] = self._prepare_static_cache(
                 cache_implementation=generation_config.cache_implementation,
                 batch_size=cache_batch_size,
                 max_cache_len=max_cache_length,
                 prefill_chunk_size=generation_config.prefill_chunk_size,
                 model_kwargs=model_kwargs,
+                early_init=compile_prefill,
             )
         elif generation_config.cache_implementation == "quantized":
             if self.config.is_encoder_decoder or not self._supports_default_dynamic_cache():
@@ -2561,6 +2566,170 @@ class GenerationMixin(ContinuousMixin):
 
         # Return the compiled wrapper
         return self.get_compiled_call(new_compile_config)
+
+    def _resolve_effective_compile_config(
+        self: "GenerativePreTrainedModel", cache: Cache | None, compile_config: "CompileConfig | None"
+    ) -> "CompileConfig":
+        new_compile_config = (
+            copy.deepcopy(compile_config) if compile_config is not None else self._default_compile_config()
+        )
+        if is_flash_attention_requested(self.config) and compile_config is not None and new_compile_config.fullgraph:
+            new_compile_config.fullgraph = False
+        if new_compile_config._allow_overrides and cache is not None:
+            new_compile_config = cache.restrict_compile_config(new_compile_config, warnings=False)
+        return new_compile_config
+
+    def _can_compile_decode_step(
+        self: "GenerativePreTrainedModel",
+        will_compile: bool,
+        cache: Cache | None,
+        generation_config: GenerationConfig,
+        logits_processor: LogitsProcessorList,
+        stopping_criteria: StoppingCriteriaList,
+        synced_gpus: bool,
+        model_kwargs: dict[str, Any],
+    ) -> bool:
+        if not will_compile or self.config.is_encoder_decoder or synced_gpus or generation_config.return_dict_in_generate:
+            return False
+        compile_cfg = generation_config.compile_config
+        if compile_cfg is not None and not compile_cfg.compile_decode_step:
+            return False
+        if not model_kwargs.get("use_cache", True):
+            return False
+        if not (isinstance(cache, StaticCache) and cache.is_compileable and not any(cache.is_linear)):
+            return False
+        if self.is_remote_code() or hasattr(self, "create_masks_for_generate"):
+            return False
+        if any(
+            model_kwargs.get(k) is not None
+            for k in ("token_type_ids", "mm_token_type_ids", "moe_mm_token_type_ids", "block_sequence_ids")
+        ):
+            return False
+        max_length = stopping_criteria.max_length
+        max_cache_shape = cache.get_max_length()
+        if not isinstance(max_length, int) or max_cache_shape is None or max_length > max_cache_shape:
+            return False
+        compilable_processors = (
+            TemperatureLogitsWarper,
+            TopKLogitsWarper,
+            TopPLogitsWarper,
+            TopHLogitsWarper,
+            MinPLogitsWarper,
+            TypicalLogitsWarper,
+            LogitNormalization,
+            RepetitionPenaltyLogitsProcessor,
+        )
+        for proc in logits_processor:
+            if type(proc) not in compilable_processors:
+                return False
+            if isinstance(proc, RepetitionPenaltyLogitsProcessor) and proc.prompt_ignore_length is not None:
+                if not isinstance(proc.prompt_ignore_length, (int, torch.Tensor)):
+                    return False
+        for crit in stopping_criteria:
+            if type(crit) not in (MaxLengthCriteria, EosTokenCriteria):
+                return False
+        return True
+
+    def _get_compiled_decode_step(
+        self: "GenerativePreTrainedModel",
+        compile_config: "CompileConfig",
+        logits_processor: LogitsProcessorList,
+        *,
+        do_sample: bool,
+        has_eos_stopping_criteria: bool,
+        has_eos_tensor: bool,
+        track_output_ids: bool,
+        use_logits_to_keep: bool,
+    ) -> Callable:
+        def _proc_key(p: Any) -> tuple[Any, ...]:
+            cls = type(p)
+            if cls is TemperatureLogitsWarper:
+                return (cls, p.temperature)
+            if cls is TopKLogitsWarper:
+                return (cls, p.top_k, p.filter_value)
+            if cls is TopPLogitsWarper:
+                return (cls, p.top_p, p.min_tokens_to_keep, p.filter_value)
+            if cls is TopHLogitsWarper:
+                return (cls, p.top_h, p.min_tokens_to_keep, p.filter_value)
+            if cls is MinPLogitsWarper:
+                return (cls, p.min_p, p.min_tokens_to_keep, p.filter_value)
+            if cls is TypicalLogitsWarper:
+                return (cls, p.mass, p.min_tokens_to_keep, p.filter_value)
+            if cls is RepetitionPenaltyLogitsProcessor:
+                return (cls, p.penalty)
+            return (cls,)
+
+        cfg_dict = compile_config.to_dict()
+        cfg_key = (
+            cfg_dict.get("fullgraph"),
+            cfg_dict.get("dynamic"),
+            cfg_dict.get("backend"),
+            cfg_dict.get("mode"),
+            tuple(sorted((cfg_dict.get("options") or {}).items())),
+        )
+        key = (
+            cfg_key,
+            do_sample,
+            has_eos_stopping_criteria,
+            has_eos_tensor,
+            track_output_ids,
+            use_logits_to_keep,
+            tuple(_proc_key(p) for p in logits_processor),
+        )
+        step_cache: dict[Any, Callable] | None = getattr(self, "_compiled_decode_steps", None)
+        if step_cache is None:
+            step_cache = {}
+            self._compiled_decode_steps = step_cache
+        compiled_step = step_cache.get(key)
+        if compiled_step is not None:
+            return compiled_step
+
+        def _decode_step(
+            next_token_2d: torch.Tensor,
+            position_ids: torch.Tensor,
+            static_attention_mask: torch.Tensor | None,
+            cache: Cache,
+            unfinished_sequences: torch.Tensor,
+            pad_token_id: torch.Tensor | None,
+            eos_tensor: torch.Tensor | None,
+            output_ids: torch.Tensor,
+            step_pos: torch.Tensor,
+        ):
+            fwd_kwargs: dict[str, Any] = {
+                "input_ids": next_token_2d,
+                "attention_mask": static_attention_mask,
+                "position_ids": position_ids,
+                "cache": cache,
+                "use_cache": True,
+                "return_dict": True,
+            }
+            if use_logits_to_keep:
+                fwd_kwargs["logits_to_keep"] = 1
+            outputs = self(**fwd_kwargs)
+            next_token_logits = outputs.logits[:, -1].to(dtype=torch.float32)
+            next_token_scores = logits_processor(output_ids, next_token_logits)
+            if do_sample:
+                probs = nn.functional.softmax(next_token_scores, dim=-1)
+                next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
+            else:
+                next_tokens = torch.argmax(next_token_scores, dim=-1)
+            if has_eos_stopping_criteria and pad_token_id is not None:
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+            if has_eos_tensor and eos_tensor is not None:
+                is_done = (next_tokens[:, None] == eos_tensor[None, :]).any(dim=-1)
+                unfinished_sequences = unfinished_sequences & ~is_done
+            next_token_2d_out = next_tokens[:, None]
+            if track_output_ids:
+                output_ids = output_ids.scatter(
+                    1, step_pos.expand(next_token_2d_out.shape[0], 1), next_token_2d_out
+                )
+            return next_token_2d_out, position_ids + 1, unfinished_sequences, output_ids, step_pos + 1
+
+        compiled_step = torch.compile(_decode_step, **cfg_dict)
+        if len(step_cache) >= 8:
+            step_cache.pop(next(iter(step_cache)))
+        step_cache[key] = compiled_step
+        return compiled_step
 
     def _get_deprecated_gen_repo(
         self,
@@ -3263,6 +3432,125 @@ class GenerationMixin(ContinuousMixin):
             stop_check = StopCheck(streamer)
 
         # If we compile, maybe override a few compilation options if they are incompatible with the cache
+        if self._can_compile_decode_step(
+            will_compile, cache, generation_config, logits_processor, stopping_criteria, synced_gpus, model_kwargs
+        ):
+            eff_compile_config = self._resolve_effective_compile_config(cache, generation_config.compile_config)
+            # Process the prefill logits first
+            model_kwargs = self._update_model_kwargs_for_generation(
+                outputs, model_kwargs, is_encoder_decoder=False
+            )
+            next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
+            vocab_size = next_token_logits.shape[-1]
+            next_token_scores = logits_processor(input_ids, next_token_logits)
+            if do_sample:
+                probs = nn.functional.softmax(next_token_scores, dim=-1)
+                next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
+            else:
+                next_tokens = torch.argmax(next_token_scores, dim=-1)
+            if has_eos_stopping_criteria:
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+
+            prompt_len = input_ids.shape[1]
+            max_length = stopping_criteria.max_length
+            rep_procs = [p for p in logits_processor if isinstance(p, RepetitionPenaltyLogitsProcessor)]
+            track_output_ids = bool(rep_procs)
+            if track_output_ids:
+                output_ids = torch.full((batch_size, max_length), vocab_size, dtype=input_ids.dtype, device=input_ids.device)
+                init_ids = input_ids
+                # Pre-mask ignored prompt positions (e.g., left padding) to vocab_size once so the
+                # compiled decode step runs a single static-shape RepetitionPenaltyLogitsProcessor.
+                ignore_len = rep_procs[0].prompt_ignore_length if len(rep_procs) == 1 else None
+                if isinstance(ignore_len, int) and ignore_len > 0:
+                    init_ids = init_ids.clone()
+                    init_ids[:, :ignore_len] = vocab_size
+                elif isinstance(ignore_len, torch.Tensor):
+                    positions = torch.arange(prompt_len, device=input_ids.device)
+                    init_ids = init_ids.masked_fill(
+                        positions[None, :] < ignore_len.to(input_ids.device)[:, None], vocab_size
+                    )
+                output_ids[:, :prompt_len] = init_ids
+                output_ids[:, prompt_len : prompt_len + 1] = next_tokens[:, None]
+                step_logits_processor = LogitsProcessorList(
+                    [
+                        RepetitionPenaltyLogitsProcessor(penalty=p.penalty)
+                        if isinstance(p, RepetitionPenaltyLogitsProcessor) and len(rep_procs) == 1
+                        else p
+                        for p in logits_processor
+                    ]
+                )
+                generated_chunks: list[torch.Tensor] | None = None
+            else:
+                output_ids = input_ids[:, :1]
+                step_logits_processor = logits_processor
+                generated_chunks = [input_ids, next_tokens[:, None]]
+
+            eos_criteria = next((c for c in stopping_criteria if isinstance(c, EosTokenCriteria)), None)
+            eos_tensor = eos_criteria.eos_token_id.to(input_ids.device) if eos_criteria is not None else None
+            if eos_tensor is not None:
+                is_done = (next_tokens[:, None] == eos_tensor[None, :]).any(dim=-1)
+                unfinished_sequences = unfinished_sequences & ~is_done
+            cur_len = prompt_len + 1
+            this_peer_finished = stop_check(unfinished_sequences, next_tokens, cur_len)
+            del outputs
+
+            if not this_peer_finished and cur_len < max_length:
+                max_cache_len = cache.get_max_length()
+                attn_mask = model_kwargs.get("attention_mask")
+                static_attention_mask = torch.ones(
+                    (batch_size, max_cache_len),
+                    dtype=attn_mask.dtype if attn_mask is not None else torch.long,
+                    device=input_ids.device,
+                )
+                if attn_mask is not None:
+                    static_attention_mask[:, : attn_mask.shape[1]] = attn_mask
+                pos_ids = model_kwargs.get("position_ids")
+                if pos_ids is not None:
+                    cur_pos = pos_ids[..., -1:].clone()
+                elif attn_mask is not None:
+                    cur_pos = attn_mask.long().sum(dim=-1, keepdim=True) - 1
+                else:
+                    cur_pos = torch.full((batch_size, 1), prompt_len, dtype=torch.long, device=input_ids.device)
+                step_pos = torch.tensor([[cur_len]], dtype=torch.long, device=input_ids.device)
+                next_token_2d = next_tokens[:, None]
+                compiled_step = self._get_compiled_decode_step(
+                    eff_compile_config,
+                    step_logits_processor,
+                    do_sample=do_sample,
+                    has_eos_stopping_criteria=has_eos_stopping_criteria,
+                    has_eos_tensor=eos_tensor is not None,
+                    track_output_ids=track_output_ids,
+                    use_logits_to_keep=bool(model_kwargs.get("logits_to_keep", 0)),
+                )
+                while not this_peer_finished and cur_len < max_length:
+                    next_token_2d, cur_pos, unfinished_sequences, output_ids, step_pos = compiled_step(
+                        next_token_2d,
+                        cur_pos,
+                        static_attention_mask,
+                        cache,
+                        unfinished_sequences,
+                        pad_token_id,
+                        eos_tensor,
+                        output_ids,
+                        step_pos,
+                    )
+                    if generated_chunks is not None:
+                        generated_chunks.append(next_token_2d)
+                    cur_len += 1
+                    this_peer_finished = stop_check(unfinished_sequences, next_token_2d.squeeze(1), cur_len)
+
+            steps_to_undo = stop_check.finish()
+            if track_output_ids:
+                input_ids = torch.cat([input_ids, output_ids[:, prompt_len : cur_len - steps_to_undo]], dim=-1)
+            else:
+                assert generated_chunks is not None
+                input_ids = torch.cat(generated_chunks, dim=-1)
+                if steps_to_undo:
+                    input_ids = input_ids[..., :-steps_to_undo]
+            if streamer is not None:
+                streamer.end()
+            return input_ids
+
         model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
@@ -4375,6 +4663,54 @@ class GenerationMixin(ContinuousMixin):
 
         # Usual prefill
         if generation_config.prefill_chunk_size is None:
+            compile_prefill = bool(
+                generation_config.compile_config is not None
+                and generation_config.compile_config.compile_prefill
+                and self._valid_auto_compile_criteria(model_kwargs, generation_config)
+            )
+            if compile_prefill and isinstance(cache, StaticCache) and not cache.is_initialized:
+                init_shape = self._get_static_cache_init_shape()
+                if init_shape is not None:
+                    num_heads, head_dim = init_shape
+                    cache.early_initialization(
+                        batch_size=input_ids.shape[0],
+                        num_heads=num_heads,
+                        head_dim=head_dim,
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
+            if compile_prefill:
+                # Keep raw 2D attention_mask inside the compiled prefill graph so `create_causal_mask`
+                # does not eagerly branch on `fast_all(attention_mask)` (which would trigger a recompile
+                # whenever prompts switch between left-padded and unpadded).
+                raw_attn_mask = model_kwargs.get("attention_mask")
+                prefill_kwargs = dict(model_kwargs)
+                if (
+                    (raw_attn_mask is None or raw_attn_mask.ndim == 2)
+                    and not self.config.is_encoder_decoder
+                    and not hasattr(self, "create_masks_for_generate")
+                ):
+                    prefill_kwargs.pop("attention_mask", None)
+                    model_inputs = self.prepare_inputs_for_generation(
+                        input_ids,
+                        next_sequence_length=next_sequence_length,
+                        is_first_iteration=is_first_iteration,
+                        **prefill_kwargs,
+                    )
+                    model_inputs["attention_mask"] = (
+                        raw_attn_mask
+                        if raw_attn_mask is not None
+                        else torch.ones(input_ids.shape[:2], dtype=torch.long, device=input_ids.device)
+                    )
+                else:
+                    model_inputs = self.prepare_inputs_for_generation(
+                        input_ids,
+                        next_sequence_length=next_sequence_length,
+                        is_first_iteration=is_first_iteration,
+                        **model_kwargs,
+                    )
+                model_forward = self._get_model_forward(True, cache, generation_config.compile_config)
+                return model_forward(**model_inputs, return_dict=True)
             model_inputs = self.prepare_inputs_for_generation(
                 input_ids,
                 next_sequence_length=next_sequence_length,

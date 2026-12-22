@@ -6800,3 +6800,105 @@ class DeferredStopCheckIntegrationTest(unittest.TestCase):
         (deferred, _), (immediate, _) = self._generate_deferred_and_immediate(inputs)
         self.assertTrue(torch.equal(deferred.sequences, immediate.sequences))
         self.assertEqual(len(deferred.scores), deferred.sequences.shape[1] - prompt_length)
+
+
+@require_torch
+class CompiledDecodeStepParityTest(unittest.TestCase):
+    """Compiled decode step and optional compiled prefill must match the standard loop token-for-token."""
+
+    def test_compiled_decode_step_parity(self):
+        from transformers import CompileConfig, Qwen2Config, Qwen2ForCausalLM
+
+        torch.manual_seed(42)
+        cfg = Qwen2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        model = Qwen2ForCausalLM(cfg).eval()
+
+        def run_gen(input_ids, attention_mask, *, compile_step, compile_prefill=False, **kw):
+            cc = CompileConfig(
+                backend="eager",
+                dynamic=False,
+                mode=None,
+                compile_decode_step=compile_step,
+                compile_prefill=compile_prefill,
+            )
+            cc._compile_all_devices = True
+            return model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                cache_implementation="static",
+                max_cache_len=24,
+                compile_config=cc,
+                **kw,
+            )
+
+        ids_lp = torch.tensor([[0, 0, 3, 4, 5], [6, 7, 8, 9, 10]])
+        mask_lp = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]])
+
+        ref = run_gen(ids_lp, mask_lp, compile_step=False, max_new_tokens=8, do_sample=False, pad_token_id=0, eos_token_id=63)
+        got = run_gen(ids_lp, mask_lp, compile_step=True, max_new_tokens=8, do_sample=False, pad_token_id=0, eos_token_id=63)
+        self.assertTrue(torch.equal(ref, got))
+
+        ref_rp = run_gen(
+            ids_lp,
+            mask_lp,
+            compile_step=False,
+            max_new_tokens=8,
+            do_sample=False,
+            repetition_penalty=1.3,
+            pad_token_id=0,
+            eos_token_id=63,
+        )
+        got_rp = run_gen(
+            ids_lp,
+            mask_lp,
+            compile_step=True,
+            compile_prefill=True,
+            max_new_tokens=8,
+            do_sample=False,
+            repetition_penalty=1.3,
+            pad_token_id=0,
+            eos_token_id=63,
+        )
+        self.assertTrue(torch.equal(ref_rp, got_rp))
+
+        eos_tok = int(ref[0, 8].item())
+        ref_eos = run_gen(
+            ids_lp, mask_lp, compile_step=False, max_new_tokens=8, do_sample=False, pad_token_id=0, eos_token_id=[eos_tok, 63]
+        )
+        got_eos = run_gen(
+            ids_lp, mask_lp, compile_step=True, max_new_tokens=8, do_sample=False, pad_token_id=0, eos_token_id=[eos_tok, 63]
+        )
+        self.assertTrue(torch.equal(ref_eos, got_eos))
+
+        # Left-padded and unpadded calls with RepetitionPenalty share the exact same compiled graphs (zero recompiles).
+        ids_full = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
+        mask_full = torch.ones_like(ids_full)
+        ref_full = run_gen(
+            ids_full,
+            mask_full,
+            compile_step=False,
+            max_new_tokens=8,
+            do_sample=False,
+            repetition_penalty=1.3,
+            pad_token_id=0,
+            eos_token_id=63,
+        )
+        got_full = run_gen(
+            ids_full,
+            mask_full,
+            compile_step=True,
+            compile_prefill=True,
+            max_new_tokens=8,
+            do_sample=False,
+            repetition_penalty=1.3,
+            pad_token_id=0,
+            eos_token_id=63,
+        )
+        self.assertTrue(torch.equal(ref_full, got_full))

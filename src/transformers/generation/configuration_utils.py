@@ -1684,6 +1684,8 @@ class CompileConfig:
     backend: str | Callable = "inductor"
     mode: str | None = "reduce-overhead"
     options: dict | None = None
+    compile_prefill: bool = False
+    compile_decode_step: bool = True
     # Used to flag our `generate` call to compile on e.g. CPU. Often not optimal, but useful for testing purposes.
     _compile_all_devices = None
     # We override some fields by default if the model's Cache does not support them - this allows to skip it
@@ -1695,7 +1697,7 @@ class CompileConfig:
             {
                 key: value
                 for key, value in self.__dict__.items()
-                if key not in ("_compile_all_devices", "_allow_overrides")
+                if key not in ("_compile_all_devices", "_allow_overrides", "compile_prefill", "compile_decode_step")
             }
         )
 
