@@ -3506,7 +3506,7 @@ class GenerationMixin(ContinuousMixin):
                 )
                 generated_chunks: list[torch.Tensor] | None = None
             else:
-                output_ids = input_ids[:, :1]
+                output_ids = torch.empty((batch_size, 1), dtype=input_ids.dtype, device=input_ids.device)
                 step_logits_processor = logits_processor
                 generated_chunks = [input_ids, next_tokens[:, None]]
 
