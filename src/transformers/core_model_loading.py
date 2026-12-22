@@ -1518,6 +1518,16 @@ class WeightConverter(WeightTransform):
 GLOBAL_WORKERS = min(4, os.cpu_count() or 4)
 
 
+def _is_same_device(tensor_device: object, target_device: object) -> bool:
+    if tensor_device is None or target_device is None or target_device == "disk":
+        return False
+    try:
+        td, pd = torch.device(tensor_device), torch.device(target_device)
+    except (TypeError, ValueError, RuntimeError):
+        return False
+    return td.type == pd.type and (pd.index is None or td.index == pd.index)
+
+
 def _materialize_copy(tensor: torch.Tensor, device=None, dtype=None) -> torch.Tensor:
     # This slicing is what actually loads the tensor from the safetensors slice object
     tensor = tensor[...]
@@ -2005,8 +2015,16 @@ def convert_and_load_state_dict_in_model(
             # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
             # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,
             # not `tp_plan`, since tp shards locally first and the conversion spike is small.
+            # Skip forcing CPU when the checkpoint slice is already materialized on `param_device`
+            # (e.g. remote accelerator weight hydration), where bouncing through host CPU would pull
+            # multi-GiB shards over the network and push the concatenated tensor right back.
             # TODO: move comment to the force_cpu doc, the flow is broken.
-            if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
+            if (
+                sharding_op is None
+                and isinstance(mapping, WeightConverter)
+                and mapping.force_cpu
+                and not _is_same_device(getattr(tensor, "device", None), param_device)
+            ):
                 param_device = "cpu"
 
             future_or_tensor = spawn_materialize(
@@ -2046,7 +2064,7 @@ def convert_and_load_state_dict_in_model(
                     # Exception for params that are so huge that they need conversions on cpu no matter what - we put them back on
                     # the correct device now (if the device_map managed to make them fit on any device, as usually they will stay on
                     # cpu and this is a no-op)
-                    if getattr(mapping, "force_cpu", False) and param_device != "disk":
+                    if getattr(mapping, "force_cpu", False) and param_device != "disk" and not _is_same_device(param.device, param_device):
                         param = param.to(param_device)
                     # Offloading support
                     if param_device == "disk" and (target_name not in model_buffers or offload_buffers):
