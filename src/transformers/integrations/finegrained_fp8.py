@@ -424,12 +424,19 @@ def fp8_grouped_matmul(input, weight, weight_scale_inv, offsets, tokens_per_expe
     )
 
 
+# Max bytes of experts dequantized at once in FP8GroupedMatmulFunction.backward().
+# Kept at module scope rather than read off the autograd.Function class inside backward()
+# because TorchDynamo wraps the class as AutogradFunctionVariable, whose attribute access
+# breaks fullgraph compilation (Unsupported: GetAttrVariable(AutogradFunctionVariable(), ...)).
+_FP8_DEQUANT_BUDGET_BYTES = 2**30
+
+
 class FP8GroupedMatmulFunction(torch.autograd.Function):
     """The finegrained-fp8 grouped matmul with a backward for the input, like `FP8LinearFunction`."""
 
     # Max bytes of experts dequantized at once in backward. Stacks under it (e.g. Qwen3-30B-A3B: 0.8 GB) go in one shot
     # with no host sync; bigger ones are chunked (DeepSeek-V3 up proj: 28.9 GiB peak -> 2.8 GiB, same time)
-    dequant_budget_bytes = 2**30
+    dequant_budget_bytes = _FP8_DEQUANT_BUDGET_BYTES
 
     @staticmethod
     def forward(ctx, input, weight, weight_scale_inv, offsets, tokens_per_expert, block_size):
@@ -443,7 +450,7 @@ class FP8GroupedMatmulFunction(torch.autograd.Function):
         grad_output = grad_output.contiguous()
         num_experts = weight.size(0)
         expert_bytes = weight[0].numel() * grad_output.element_size()
-        chunk = max(1, FP8GroupedMatmulFunction.dequant_budget_bytes // expert_bytes)
+        chunk = max(1, _FP8_DEQUANT_BUDGET_BYTES // expert_bytes)
         if chunk >= num_experts:
             w = _dequantize_fp8_weight(weight, weight_scale_inv, ctx.block_size, grad_output.dtype)
             # (S, output_dim) @ grouped (num_experts, output_dim, input_dim) -> (S, input_dim)
