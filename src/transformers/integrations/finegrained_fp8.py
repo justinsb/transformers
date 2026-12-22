@@ -178,6 +178,15 @@ def _aten_fp8_grouped_matmul(
     block_size: list[int] | None = None,
 ) -> torch.Tensor:
     del tokens_per_expert
+    # For small token counts (e.g. decode where S <= num_experts), gather only the active
+    # experts via searchsorted + torch.bmm: dequantizes S experts instead of all E and avoids
+    # aten._grouped_mm's non-CUDA-graph CPU fallback on GPUs without native grouped GEMM (e.g. SM120).
+    if input.shape[0] <= weight.shape[0]:
+        row_idx = torch.arange(input.shape[0], device=input.device, dtype=offsets.dtype)
+        expert_ids = torch.searchsorted(offsets, row_idx, right=True)
+        return _aten_fp8_batched_matmul(
+            input, weight, weight_scale_inv, block_size=block_size, expert_ids=expert_ids
+        )
     w = _dequantize_fp8_weight(weight, weight_scale_inv, block_size, input.dtype)
     return _grouped_mm(input, w.transpose(-1, -2), offs=offsets)
 
