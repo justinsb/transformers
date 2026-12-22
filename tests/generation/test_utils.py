@@ -6647,7 +6647,7 @@ class _CollectingStreamer:
 
 @require_torch
 class DeferredStopCheckSupportTest(unittest.TestCase):
-    """Where the stop decision is deferred: mps always, cuda and tpu only for a compiled forward, never for an assistant."""
+    """Where the stop decision is deferred: mps always, cuda and event-capable PrivateUse1 backends only when compiled."""
 
     def test_devices(self):
         from types import SimpleNamespace
@@ -6655,16 +6655,50 @@ class DeferredStopCheckSupportTest(unittest.TestCase):
         is_supported = DeferredStopCheck.is_supported
         mps, cuda, cpu = torch.device("mps"), torch.device("cuda"), torch.device("cpu")
         tpu = SimpleNamespace(type="tpu")
+        vxpu = SimpleNamespace(type="vxpu")
         self.assertTrue(is_supported(mps, None, False, is_assistant=False))
         self.assertTrue(is_supported(mps, None, False, is_assistant=False, will_compile=True))
-        # An uncompiled CUDA or TPU forward is host-bound: deferring gains nothing there
+        # An uncompiled CUDA or PrivateUse1 forward is host-bound: deferring gains nothing there
         self.assertFalse(is_supported(cuda, None, False, is_assistant=False))
         self.assertTrue(is_supported(cuda, None, False, is_assistant=False, will_compile=True))
-        self.assertFalse(is_supported(tpu, None, False, is_assistant=False))
-        self.assertTrue(is_supported(tpu, None, False, is_assistant=False, will_compile=True))
         self.assertFalse(is_supported(cpu, None, False, is_assistant=False, will_compile=True))
         self.assertFalse(is_supported(cuda, None, False, is_assistant=True, will_compile=True))
-        self.assertFalse(is_supported(tpu, None, False, is_assistant=True, will_compile=True))
+
+        class _FakeEvent:
+            def __init__(self, device=None, blocking=False):
+                pass
+
+            def record(self):
+                pass
+
+            def synchronize(self):
+                pass
+
+        DeferredStopCheck._event_support_cache.clear()
+        with (
+            patch.object(torch._C, "_get_privateuse1_backend_name", return_value="tpu"),
+            patch.object(torch, "Event", _FakeEvent),
+        ):
+            self.assertFalse(is_supported(tpu, None, False, is_assistant=False))
+            self.assertTrue(is_supported(tpu, None, False, is_assistant=False, will_compile=True))
+            self.assertFalse(is_supported(tpu, None, False, is_assistant=True, will_compile=True))
+            self.assertFalse(is_supported(vxpu, None, False, is_assistant=False, will_compile=True))
+
+        # Backends without torch.Event support fall back cleanly instead of raising during decode.
+        class _UnsupportedEvent:
+            def __init__(self, device=None, blocking=False):
+                pass
+
+            def record(self):
+                raise RuntimeError("Backend doesn't support events.")
+
+        DeferredStopCheck._event_support_cache.clear()
+        with (
+            patch.object(torch._C, "_get_privateuse1_backend_name", return_value="vxpu"),
+            patch.object(torch, "Event", _UnsupportedEvent),
+        ):
+            self.assertFalse(is_supported(vxpu, None, False, is_assistant=False, will_compile=True))
+        DeferredStopCheck._event_support_cache.clear()
 
     def test_privateuse1_auto_compile_criteria(self):
         from types import SimpleNamespace

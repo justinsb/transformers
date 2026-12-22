@@ -444,6 +444,28 @@ class DeferredStopCheck(StopCheck):
         self.counter = 0
         self.stop_reported = False
 
+    _event_support_cache: dict[str, bool] = {}
+
+    @classmethod
+    def _supports_events(cls, device: torch.device) -> bool:
+        if device.type in ("cuda", "mps"):
+            return True
+        privateuse1_backend = getattr(torch._C, "_get_privateuse1_backend_name", lambda: None)()
+        if privateuse1_backend in (None, "privateuseone") or device.type != privateuse1_backend:
+            return False
+        cached = cls._event_support_cache.get(device.type)
+        if cached is not None:
+            return cached
+        try:
+            event = torch.Event(device=device, blocking=True)
+            event.record()
+            event.synchronize()
+            supported = True
+        except (RuntimeError, NotImplementedError, AttributeError, TypeError):
+            supported = False
+        cls._event_support_cache[device.type] = supported
+        return supported
+
     @staticmethod
     def is_supported(
         device: torch.device,
@@ -454,15 +476,16 @@ class DeferredStopCheck(StopCheck):
     ) -> bool:
         """
         Whether the stop decision can safely be deferred by a step, in this decoding context.
-        We defer on `"mps"`, and on `"cuda"` or `"tpu"` when the forward is compiled. In general, deferring only pays off when the
-        device itself (in opposition to the cpu) is the bottleneck.
+        We defer on `"mps"`, and on `"cuda"` or any registered PrivateUse1 accelerator that implements
+        `torch.Event` when the forward is compiled. In general, deferring only pays off when the device
+        itself (in opposition to the cpu) is the bottleneck.
         If the user requests to return the `Cache`, we need this `Cache` to be able to rollback its states correctly, so that the last
         `forward` can be correctly reverted.
         """
         # Skip if it's an assistant
         if is_assistant:
             return False
-        if not (device.type == "mps" or (device.type in ("cuda", "tpu") and will_compile)):
+        if not (device.type == "mps" or (will_compile and DeferredStopCheck._supports_events(device))):
             return False
         # Since this is called after prefill, if we still do not have any cache, it means we'll never have one
         if cache is None:
@@ -2498,7 +2521,7 @@ class GenerationMixin(ContinuousMixin):
         privateuse1_backend = getattr(torch._C, "_get_privateuse1_backend_name", lambda: None)()
         valid_hardware = (
             self.device.type in ["cuda", "xpu", "neuron", "tpu", "mps"]
-            or (privateuse1_backend is not None and self.device.type == privateuse1_backend)
+            or (privateuse1_backend not in (None, "privateuseone") and self.device.type == privateuse1_backend)
             or bool(
                 generation_config.compile_config is not None
                 and generation_config.compile_config._compile_all_devices
