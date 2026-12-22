@@ -1396,7 +1396,8 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
                 self.dtype, self.device = conv_states.dtype, conv_states.device
             if state_idx == 0:
                 # Move to the same device
-                self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
+                if self.cumulative_length_linear.device != self.device:
+                    self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
                 if not is_torchdynamo_compiling():
                     torch._dynamo.mark_static_address(self.cumulative_length_linear)
             # Even if prefill is larger/shorter than the conv_size, the tensor is usually either padded or truncated, except if
@@ -1967,7 +1968,15 @@ class Cache:
                 f"`head_dim` was provided as a list of length {len(num_heads)}, but the Cache currently has {len(self.layers)} layers"
             )
 
+        target_device = torch.device(device)
         for layer, layer_num_heads, layer_head_dim in zip(self.layers, num_heads, head_dim):
+            if (
+                isinstance(layer, LinearAttentionCacheLayerMixin)
+                and layer.cumulative_length_linear.device != target_device
+            ):
+                layer.cumulative_length_linear = layer.cumulative_length_linear.to(target_device)
+                if not is_torchdynamo_compiling():
+                    torch._dynamo.mark_static_address(layer.cumulative_length_linear)
             if not layer.supports_early_init or layer.is_initialized:
                 continue
             # Note that the initialization needs all dimensions (except -2), as well as device and dtype, so we use
